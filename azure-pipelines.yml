@@ -1,0 +1,141 @@
+trigger: none
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - group: vg-pr-agent
+  - name: DOCKER_IMAGE
+    value: 'pragent/pr-agent:latest'
+
+# Reference the Variable Group containing secrets
+# Must be created manually in Azure DevOps:
+# Pipelines → Library → Variable groups → vg-pr-agent
+# Variables:
+#  - AZURE_DEVOPS_TOKEN (PAT)
+#  - GOOGLE_APPLICATION_CREDENTIALS_JSON (GCP service account JSON)
+#  - VERTEX_AI_PROJECT_ID
+#  - VERTEX_AI_LOCATION (optional, defaults to us-central1)
+#  - VERTEX_AI_MODEL_NAME (optional, defaults to gemini-pro)
+#
+# Pipeline Trigger:
+# This pipeline is triggered automatically by Branch Policies (configured manually in Azure DevOps)
+# when a PR is created for branches: main, dev, test
+# No manual trigger or push-based trigger is used
+
+stages:
+
+  # Stage 1: PR Analysis with PR-Agent (docker run)
+  - stage: CodeReview
+    displayName: 'PR-Agent Code Review'
+    jobs:
+      - job: AnalyzeCode
+        displayName: 'Analyze with PR-Agent'
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - script: |
+              # Create logs directory
+              mkdir -p .pr-agent/logs
+
+              if [ -z "$PULL_REQUEST_ID" ]; then
+                echo "This pipeline must run for an Azure DevOps pull request."
+                exit 1
+              fi
+
+              PR_URL="${COLLECTION_URI%/}/${TEAM_PROJECT}/_git/${REPOSITORY_NAME}/pullrequest/${PULL_REQUEST_ID}"
+              echo "PR_URL=$PR_URL"
+
+              rm -f "$CREDENTIALS_FILE"
+              printf '%s' "$GOOGLE_APPLICATION_CREDENTIALS_JSON" > "$CREDENTIALS_FILE"
+              chmod 600 "$CREDENTIALS_FILE"
+              rm -f "$REVIEW_OUTPUT_FILE"
+
+              # Run PR-Agent analysis with docker run
+              # Credentials come from Variable Group (vg-pr-agent)
+              set +e
+              docker run --rm \
+                -e config__git_provider \
+                -e config__model \
+                -e config__fallback_models \
+                -e azure_devops__org \
+                -e azure_devops__pat \
+                -e GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp-credentials.json \
+                -e VERTEXAI_PROJECT \
+                -e VERTEXAI_LOCATION \
+                -v "$CREDENTIALS_FILE:/tmp/gcp-credentials.json:ro" \
+                -v "$(System.DefaultWorkingDirectory)/.pr-agent/config.toml:/app/pr_agent/config.toml:ro" \
+                -v "$(System.DefaultWorkingDirectory)/.pr-agent/logs:/app/logs" \
+                "$DOCKER_IMAGE" \
+                --pr_url="$PR_URL" \
+                --json-output=/app/logs/pr-agent-review.json \
+                review \
+                --pr_reviewer.extra_instructions="$PR_REVIEWER_INSTRUCTIONS"
+              PR_AGENT_EXIT_CODE=$?
+
+              if [ "$PR_AGENT_EXIT_CODE" -ne 0 ]; then
+                echo "##vso[task.logissue type=error]PR-Agent failed. The pull request has problems and cannot be approved."
+                echo "##vso[task.complete result=Failed;]PR-Agent review failed with exit code $PR_AGENT_EXIT_CODE"
+                exit "$PR_AGENT_EXIT_CODE"
+              fi
+
+              if [ ! -s "$REVIEW_OUTPUT_FILE" ]; then
+                echo "##vso[task.logissue type=error]PR-Agent did not generate structured review output."
+                echo "##vso[task.complete result=Failed;]The pull request review could not be validated."
+                exit 1
+              fi
+
+              FINDINGS_COUNT="$(python3 -c 'import json, sys; data = json.load(open(sys.argv[1], encoding="utf-8")); print(len(data.get("review", {}).get("key_issues_to_review") or []))' "$REVIEW_OUTPUT_FILE")"
+              if [ "$FINDINGS_COUNT" -gt 0 ]; then
+                echo "##vso[task.logissue type=error]PR-Agent found $FINDINGS_COUNT problem(s). The pull request has problems and cannot be approved."
+                echo "##vso[task.complete result=Failed;]PR-Agent reported $FINDINGS_COUNT actionable finding(s)."
+                exit 1
+              fi
+
+              echo "PR-Agent review completed successfully."
+            displayName: 'Run PR-Agent Analysis'
+            continueOnError: false
+            env:
+              config__git_provider: azure
+              config__model: vertex_ai/$(VERTEX_AI_MODEL_NAME)
+              config__fallback_models: '["vertex_ai/$(VERTEX_AI_MODEL_NAME)"]'
+              azure_devops__org: $(System.CollectionUri)
+              azure_devops__pat: $(AZURE_DEVOPS_TOKEN)
+              GOOGLE_APPLICATION_CREDENTIALS_JSON: $(GOOGLE_APPLICATION_CREDENTIALS_JSON)
+              VERTEXAI_PROJECT: $(VERTEX_AI_PROJECT_ID)
+              VERTEXAI_LOCATION: $(VERTEX_AI_LOCATION)
+              PR_REVIEWER_INSTRUCTIONS: |
+                Ao revisar .NET/C#, aplique estas regras.
+                CRÍTICO: não instanciar HttpClient diretamente; use DI, IHttpClientFactory ou cliente tipado.
+                CRÍTICO: não usar .Result, .Wait() ou GetAwaiter().GetResult(); use async/await e CancellationToken.
+                CRÍTICO: não silenciar exceções; catch vazio, apenas com comentário ou sem log, recuperação ou relançamento é violação. Exemplo: catch (InvalidOperationException) { /* ignorado */ }. Sem recuperação segura, exija log contextual e throw.
+                ALTO: respeite responsabilidade única; sinalize classes excessivamente grandes ou acima de aproximadamente 150 linhas.
+                ALTO: injete dependências pelo construtor ou contêiner; evite new para colaboradores internos.
+                MÉDIO: use ?? ou ??= quando simplificar tratamento de null.
+                MÉDIO: descarte IDisposable e IAsyncDisposable com using ou await using.
+                Relate somente problemas no diff, com linha, impacto e correção. Não aprove o PR com violações críticas.
+              DOCKER_IMAGE: $(DOCKER_IMAGE)
+              CREDENTIALS_FILE: $(Agent.TempDirectory)/gcp-credentials.json
+              REVIEW_OUTPUT_FILE: $(System.DefaultWorkingDirectory)/.pr-agent/logs/pr-agent-review.json
+              PULL_REQUEST_ID: $(System.PullRequest.PullRequestId)
+              COLLECTION_URI: $(System.CollectionUri)
+              TEAM_PROJECT: $(System.TeamProject)
+              REPOSITORY_NAME: $(Build.Repository.Name)
+
+          - script: |
+              rm -f "$CREDENTIALS_FILE"
+            displayName: 'Remove Google Cloud credentials'
+            condition: always()
+            env:
+              CREDENTIALS_FILE: $(Agent.TempDirectory)/gcp-credentials.json
+
+          - script: |
+              # Display analysis logs
+              if [ -d ".pr-agent/logs" ]; then
+                echo "##[group]PR-Agent Analysis Logs"
+                find .pr-agent/logs -type f -exec echo "File: {}" \; -exec cat {} \;
+                echo "##[endgroup]"
+              fi
+            displayName: 'Show Analysis Logs'
+            condition: always()
